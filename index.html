@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Sky Reflex</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;overflow:hidden;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#fff;
+    background:linear-gradient(180deg,#0b3d91 0%,#2f80ed 55%,#9ad0ff 100%)}
+  #game{position:fixed;inset:0;touch-action:none}
+  canvas{display:block;width:100%;height:100%}
+  #hud{position:fixed;top:0;left:0;right:0;display:flex;justify-content:space-between;padding:14px 18px;font-weight:800;
+    font-size:20px;text-shadow:0 2px 6px rgba(0,0,0,.35);pointer-events:none}
+  .pill{background:rgba(0,0,0,.25);padding:6px 14px;border-radius:999px}
+  .screen{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;
+    background:rgba(5,25,70,.55);backdrop-filter:blur(3px);text-align:center;padding:24px}
+  .hidden{display:none!important}
+  h1{font-size:clamp(40px,9vw,76px);letter-spacing:2px;line-height:1}
+  h1 span{color:#9ad0ff}
+  p{max-width:440px;opacity:.92;font-size:17px;line-height:1.4}
+  button{font:inherit;font-weight:800;font-size:20px;border:0;border-radius:14px;padding:14px 34px;cursor:pointer;
+    background:#fff;color:#0b3d91;box-shadow:0 6px 0 #9ad0ff}
+  button:active{transform:translateY(3px);box-shadow:0 3px 0 #9ad0ff}
+  input{font:inherit;font-size:18px;padding:10px 14px;border-radius:10px;border:0;width:200px;text-align:center}
+  table{border-collapse:collapse;min-width:260px;font-size:17px}
+  td{padding:4px 12px;border-bottom:1px solid rgba(255,255,255,.2)}
+  td:first-child{opacity:.7}td:last-child{text-align:right;font-weight:800}
+  .big{font-size:56px;font-weight:900}
+  small{opacity:.75}
+</style>
+</head>
+<body>
+<div id="game"><canvas id="c"></canvas></div>
+<div id="hud" class="hidden"><div class="pill">⏱ <span id="time">30</span>s</div><div class="pill">x<span id="combo">1</span></div><div class="pill">★ <span id="score">0</span></div></div>
+
+<div id="start" class="screen">
+  <h1>SKY <span>REFLEX</span></h1>
+  <p>Clouds light up across the sky. Tap them before they fade. Every hit makes the sky faster. Miss a cloud and your combo resets.</p>
+  <button id="play">PLAY · 30s</button>
+  <table id="board1"></table>
+  <small>Built for event booths · one tap to play</small>
+</div>
+
+<div id="over" class="screen hidden">
+  <div>FINAL SCORE</div>
+  <div class="big" id="final">0</div>
+  <div id="stats"></div>
+  <div id="nameRow"><input id="name" maxlength="12" placeholder="Your name"> <button id="save">SAVE</button></div>
+  <table id="board2"></table>
+  <button id="again">PLAY AGAIN</button>
+</div>
+
+<script>
+(() => {
+  const ROUND = 30;
+  const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+  const $ = id => document.getElementById(id);
+  let W, H, DPR;
+  function resize(){ DPR = window.devicePixelRatio||1; W = innerWidth; H = innerHeight;
+    cv.width = W*DPR; cv.height = H*DPR; ctx.setTransform(DPR,0,0,DPR,0,0); }
+  addEventListener('resize', resize); resize();
+
+  // ---- leaderboard (local to this device, perfect for a booth) ----
+  const KEY = 'skyreflex_board';
+  let memBoard = [];
+  const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || []; } catch(e){ return memBoard; } };
+  const store = b => { memBoard = b; try { localStorage.setItem(KEY, JSON.stringify(b)); } catch(e){} };
+  function drawBoard(el){ const b = load(); el.innerHTML = b.length ? '<tr><td colspan=2 style="text-align:center;opacity:1;font-weight:800">TOP 5</td></tr>' +
+      b.slice(0,5).map((r,i)=>`<tr><td>${i+1}. ${r.n.replace(/[<>&]/g,'')}</td><td>${r.s}</td></tr>`).join('') : ''; }
+
+  // ---- background clouds (decor) ----
+  const deco = Array.from({length:7}, () => ({x:Math.random(), y:Math.random()*0.9, s:0.5+Math.random(), v:0.00003+Math.random()*0.00006}));
+
+  function cloud(x, y, r, fill, glow){
+    ctx.save(); if (glow){ ctx.shadowColor = glow; ctx.shadowBlur = 30; }
+    ctx.fillStyle = fill; ctx.beginPath();
+    ctx.arc(x - r*0.7, y + r*0.15, r*0.6, 0, 7); ctx.arc(x, y - r*0.2, r*0.8, 0, 7);
+    ctx.arc(x + r*0.75, y + r*0.1, r*0.62, 0, 7); ctx.rect(x - r*1.3, y + r*0.1, r*2.6, r*0.65);
+    ctx.fill(); ctx.restore();
+  }
+
+  // ---- game state ----
+  let targets = [], pops = [], score = 0, combo = 1, hits = 0, misses = 0, best = 0,
+      tStart = 0, running = false, nextSpawn = 0, reactSum = 0;
+
+  function level(){ return Math.min(1, hits / 55); }               // 0..1 difficulty
+  function life(){ return 1900 - 900*level(); }                    // ms a cloud stays lit
+  function gap(){ return 950 - 500*level(); }                      // ms between spawns
+
+  function spawn(now){
+    const r = Math.max(28, Math.min(W,H) * (0.09 - 0.035*level()));
+    let x, y, tries = 0;
+    do { x = r*1.4 + Math.random()*(W - r*2.8); y = 90 + r + Math.random()*(H - 140 - r*2); tries++; }
+    while (tries < 12 && targets.some(t => Math.hypot(t.x-x, t.y-y) < r*2.6));
+    const gold = Math.random() < 0.08;
+    targets.push({x, y, r, born: now, life: life() * (gold ? 0.7 : 1), gold});
+  }
+
+  function start(){
+    targets = []; pops = []; score = 0; combo = 1; hits = 0; misses = 0; best = 0; reactSum = 0;
+    tStart = performance.now(); nextSpawn = tStart + 400; running = true;
+    $('start').classList.add('hidden'); $('over').classList.add('hidden'); $('hud').classList.remove('hidden');
+    $('nameRow').classList.remove('hidden');
+  }
+
+  function end(){
+    running = false; $('hud').classList.add('hidden');
+    $('final').textContent = score;
+    const acc = hits + misses ? Math.round(100*hits/(hits+misses)) : 0;
+    const avg = hits ? Math.round(reactSum/hits) : 0;
+    $('stats').textContent = `${hits} hits · ${acc}% accuracy · ${avg} ms avg reaction · best combo x${best}`;
+    drawBoard($('board2')); $('over').classList.remove('hidden'); $('name').value = '';
+  }
+
+  function tap(px, py){
+    if (!running) return;
+    const now = performance.now();
+    for (let i = targets.length - 1; i >= 0; i--){
+      const t = targets[i];
+      if (Math.hypot(px - t.x, py - t.y) < t.r * 1.25){
+        const react = now - t.born, speedBonus = Math.max(0, Math.round((t.life - react) / t.life * 50));
+        const pts = (100 + speedBonus) * combo * (t.gold ? 3 : 1);
+        score += pts; hits++; reactSum += react; combo = Math.min(8, combo + (hits % 3 === 0 ? 1 : 0)); best = Math.max(best, combo);
+        pops.push({x:t.x, y:t.y, txt:'+'+pts, born:now, gold:t.gold}); targets.splice(i,1); return;
+      }
+    }
+    combo = 1; misses++; pops.push({x:px, y:py, txt:'miss', born:now, miss:true});
+  }
+
+  $('game').addEventListener('pointerdown', e => tap(e.clientX, e.clientY));
+  $('play').onclick = start; $('again').onclick = start;
+  $('save').onclick = () => { const n = $('name').value.trim() || 'Player';
+    const b = load(); b.push({n, s:score}); b.sort((a,c)=>c.s-a.s); store(b.slice(0,20));
+    drawBoard($('board2')); drawBoard($('board1')); $('nameRow').classList.add('hidden'); };
+  drawBoard($('board1'));
+
+  function frame(now){
+    ctx.clearRect(0,0,W,H);
+    deco.forEach(d => { d.x += d.v*16; if (d.x > 1.2) d.x = -0.2; cloud(d.x*W, d.y*H, 40*d.s, 'rgba(255,255,255,.18)'); });
+
+    if (running){
+      const left = ROUND - (now - tStart)/1000;
+      $('time').textContent = Math.max(0, Math.ceil(left)); $('score').textContent = score; $('combo').textContent = combo;
+      if (left <= 0) end();
+      if (now >= nextSpawn){ spawn(now); nextSpawn = now + gap(); }
+      for (let i = targets.length - 1; i >= 0; i--){
+        const t = targets[i], k = (now - t.born) / t.life;
+        if (k >= 1){ targets.splice(i,1); combo = 1; misses++; continue; }
+        const pulse = 1 + Math.sin(now/90)*0.04, a = 1 - k*0.75;
+        cloud(t.x, t.y, t.r*pulse, t.gold ? `rgba(255,215,90,${a})` : `rgba(255,255,255,${a})`, t.gold ? '#ffd75a' : '#9ad0ff');
+        ctx.strokeStyle = t.gold ? '#ffb300' : '#0b3d91'; ctx.lineWidth = 4;
+        ctx.beginPath(); ctx.arc(t.x, t.y + t.r*0.95, t.r*0.35, -Math.PI/2, -Math.PI/2 + Math.PI*2*(1-k)); ctx.stroke();
+      }
+    }
+    for (let i = pops.length - 1; i >= 0; i--){
+      const p = pops[i], k = (now - p.born)/600; if (k >= 1){ pops.splice(i,1); continue; }
+      ctx.globalAlpha = 1 - k; ctx.fillStyle = p.miss ? '#ff6b6b' : p.gold ? '#ffd75a' : '#fff';
+      ctx.font = '800 22px system-ui'; ctx.textAlign = 'center'; ctx.fillText(p.txt, p.x, p.y - 30*k); ctx.globalAlpha = 1;
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
